@@ -1236,3 +1236,157 @@ test('Upstream SSE error and non-2xx responses strictly redact candidate.token b
     await leakyUpstream.close();
   }
 });
+
+// Regression invariant for bare-origin OpenAI/Responses channels (e.g. local Strata/vLLM servers):
+// bare origin (`http://host:port`) tries `/v1/...` first and falls back once on 404 to root `/...`
+// on the same candidate without burning failover or rewriting explicit non-empty paths.
+test('Bare-origin openai and responses endpoints auto-append /v1 and fall back once on 404 to root paths', async () => {
+  let mode = 'v1';
+  const seenPrimary = [];
+  let fallbackHits = 0;
+
+  const primary = await startMockServer(async (req, res) => {
+    seenPrimary.push(`${req.method} ${req.url}`);
+    if (req.method === 'POST') await readJson(req);
+    const okModels = (mode === 'v1' && req.url === '/v1/models') || (mode === 'root' && req.url === '/models');
+    if (req.method === 'GET' && okModels) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: `${mode}-m1` }] }));
+      return;
+    }
+    const okChat = (mode === 'v1' && req.url === '/v1/chat/completions') || (mode === 'root' && req.url === '/chat/completions');
+    if (req.method === 'POST' && okChat) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'c1',
+        model: 'm1',
+        choices: [{ index: 0, message: { role: 'assistant', content: `chat:${mode}:${req.url}` }, finish_reason: 'stop' }],
+      }));
+      return;
+    }
+    const okResp = (mode === 'v1' && req.url === '/v1/responses') || (mode === 'root' && req.url === '/responses');
+    if (req.method === 'POST' && okResp) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'r1',
+        model: 'm1',
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `resp:${mode}:${req.url}` }] }],
+      }));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'not found' } }));
+  });
+
+  const secondary = await startMockServer(async (req, res) => {
+    fallbackHits += 1;
+    if (req.method === 'POST') await readJson(req);
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'fb' }] }));
+  });
+
+  const gw = createChannelGateway({
+    resolveRoute: slug => {
+      if (slug === 'claude') {
+        return {
+          backendId: 'claude',
+          nativeProtocol: 'openai',
+          token: 'sk-bare-oa',
+          channel: { id: 'bare-oa', name: 'BareOA', endpoints: { openai: primary.url }, models: ['m1'] },
+          fallbacks: [{ token: 'sk-fb', channel: { id: 'fb', name: 'FB', endpoints: { openai: `${secondary.url}/v1` }, models: ['m1'] } }],
+        };
+      }
+      if (slug === 'codex') {
+        return {
+          backendId: 'codex',
+          nativeProtocol: 'responses',
+          token: 'sk-bare-resp',
+          channel: { id: 'bare-resp', name: 'BareResp', endpoints: { responses: `${primary.url}/` }, models: ['m1'] },
+          fallbacks: [],
+        };
+      }
+      return null;
+    },
+  });
+
+  try {
+    await gw.ensureStarted();
+    const oaEp = gw.endpointFor('claude');
+    const respEp = gw.endpointFor('codex');
+
+    // 1) Server serving /v1/* hits /v1 paths directly on first try.
+    mode = 'v1';
+    const mV1 = await fetch(`${oaEp.v1Url}/models`, { headers: { authorization: `Bearer ${oaEp.token}` } });
+    assert.equal(mV1.status, 200);
+    assert.equal((await mV1.json()).data[0].id, 'v1-m1');
+
+    const cV1 = await fetch(`${oaEp.v1Url}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${oaEp.token}` },
+      body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+    });
+    assert.equal(cV1.status, 200);
+    assert.equal((await cV1.json()).choices[0].message.content, 'chat:v1:/v1/chat/completions');
+
+    const rV1 = await fetch(`${respEp.v1Url}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${respEp.token}` },
+      body: JSON.stringify({ model: 'm1', input: 'hi', stream: false }),
+    });
+    assert.equal(rV1.status, 200);
+    assert.equal((await rV1.json()).output[0].content[0].text, 'resp:v1:/v1/responses');
+    assert.deepEqual(seenPrimary, ['GET /v1/models', 'POST /v1/chat/completions', 'POST /v1/responses']);
+
+    // 2) Server serving root /* falls back once from /v1/* to /* on 404 without hitting secondary fallback.
+    seenPrimary.length = 0;
+    mode = 'root';
+    const mRoot = await fetch(`${oaEp.v1Url}/models`, { headers: { authorization: `Bearer ${oaEp.token}` } });
+    assert.equal(mRoot.status, 200);
+    assert.equal((await mRoot.json()).data[0].id, 'root-m1');
+
+    const cRoot = await fetch(`${oaEp.v1Url}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${oaEp.token}` },
+      body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: false }),
+    });
+    assert.equal(cRoot.status, 200);
+    assert.equal((await cRoot.json()).choices[0].message.content, 'chat:root:/chat/completions');
+
+    const rRoot = await fetch(`${respEp.v1Url}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${respEp.token}` },
+      body: JSON.stringify({ model: 'm1', input: 'hi', stream: false }),
+    });
+    assert.equal(rRoot.status, 200);
+    assert.equal((await rRoot.json()).output[0].content[0].text, 'resp:root:/responses');
+    assert.deepEqual(seenPrimary, [
+      'GET /v1/models', 'GET /models',
+      'POST /v1/chat/completions', 'POST /chat/completions',
+      'POST /v1/responses', 'POST /responses',
+    ]);
+    assert.equal(fallbackHits, 0, 'bare-origin 404 root fallback stays on primary candidate');
+
+    // 3) probeChannel covers both /v1/* primary and 404 root fallback for models + chat probes, while non-bare keeps exact path.
+    mode = 'v1';
+    const pV1 = await probeChannel({ protocol: 'openai', baseUrl: primary.url, apiKey: 'sk-probe' });
+    assert.equal(pV1.ok, true);
+    assert.deepEqual(pV1.models, ['v1-m1']);
+
+    mode = 'root';
+    seenPrimary.length = 0;
+    const pRootModels = await probeChannel({ protocol: 'openai', baseUrl: primary.url, apiKey: 'sk-probe', probe: 'models' });
+    assert.equal(pRootModels.ok, true);
+    assert.deepEqual(pRootModels.models, ['root-m1']);
+    const pRootChat = await probeChannel({ protocol: 'responses', baseUrl: primary.url, apiKey: 'sk-probe', model: 'm1', probe: 'chat' });
+    assert.equal(pRootChat.ok, true);
+    assert.deepEqual(seenPrimary, ['GET /v1/models', 'GET /models', 'POST /v1/responses', 'POST /responses']);
+
+    seenPrimary.length = 0;
+    const pExplicit = await probeChannel({ protocol: 'openai', baseUrl: `${primary.url}/v1`, apiKey: 'sk-probe', probe: 'models' });
+    assert.equal(pExplicit.ok, false);
+    assert.equal(pExplicit.status, 404);
+    assert.deepEqual(seenPrimary, ['GET /v1/models']);
+  } finally {
+    await gw.close();
+    await primary.close();
+    await secondary.close();
+  }
+});

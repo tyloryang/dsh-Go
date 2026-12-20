@@ -915,3 +915,46 @@ test('pinned gateway route stays alive during Gateway -> OAuth and Gateway -> Di
   assert.equal(f.gw.resolveRoute('claude'), null);
   assert.equal(k4, 'claude/claude-4');
 });
+
+test('Bare-origin openai and responses URLs try /v1/models first and fall back once to /models on 404 in channel-models', async t => {
+  const f = fixture(t);
+  let mode = 'v1';
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push(req.url);
+    if (mode === 'v1' && req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'v1-model' }] }));
+      return;
+    }
+    if (mode === 'root' && req.url === '/models') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'root-model' }] }));
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // 1) Bare origin with /v1/models server -> single hit to /v1/models.
+  mode = 'v1';
+  const oaV1 = await f.run({ op: 'channel-models', endpoints: { openai: base }, key: KEY_A });
+  assert.deepEqual(oaV1.result, { models: ['v1-model'] });
+  const rpV1 = await f.run({ op: 'channel-models', endpoints: { responses: `${base}/` }, key: KEY_A });
+  assert.deepEqual(rpV1.result, { models: ['v1-model'] });
+  assert.deepEqual(seen, ['/v1/models', '/v1/models']);
+
+  // 2) Bare origin serving /models at root -> 404 on /v1/models falls back to /models.
+  seen.length = 0;
+  mode = 'root';
+  const oaRoot = await f.run({ op: 'channel-models', endpoints: { openai: base }, key: KEY_A });
+  assert.deepEqual(oaRoot.result, { models: ['root-model'] });
+  assert.deepEqual(seen, ['/v1/models', '/models']);
+
+  // 3) Explicit /v1 endpoint returning 404 does NOT fall back to root /models.
+  seen.length = 0;
+  const explicitV1 = await f.run({ op: 'channel-models', endpoints: { openai: `${base}/v1` }, key: KEY_A });
+  assert.equal(explicitV1.ok, false);
+  assert.equal(explicitV1.error.code, 'models-unavailable');
+  assert.deepEqual(seen, ['/v1/models']);
+});

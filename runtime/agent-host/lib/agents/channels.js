@@ -219,9 +219,18 @@ function noteOf(raw) {
 // order the addresses are asked. Anthropic's own takes x-api-key; services
 // that speak its protocol often take a bearer instead.
 const bearer = key => ({ authorization: `Bearer ${key}` });
+const openaiModelUrls = (base, defaultBase = OFFICIAL_BASE.openai) => {
+  if (!base) return [`${defaultBase}/models`];
+  const clean = base.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(clean);
+    if (parsed.pathname === '/' || parsed.pathname === '') return [`${clean}/v1/models`, `${clean}/models`];
+  } catch {}
+  return [`${clean}/models`];
+};
 const MODEL_LISTS = {
-  openai: (base, key) => [[`${base || OFFICIAL_BASE.openai}/models`], [bearer(key)]],
-  responses: (base, key) => [[`${base || OFFICIAL_BASE.responses}/models`], [bearer(key)]],
+  openai: (base, key) => [openaiModelUrls(base, OFFICIAL_BASE.openai), [bearer(key)]],
+  responses: (base, key) => [openaiModelUrls(base, OFFICIAL_BASE.responses), [bearer(key)]],
   anthropic: (base, key) => {
     const root = base || OFFICIAL_BASE.anthropic;
     return [[`${root}${root.endsWith('/v1') ? '' : '/v1'}/models?limit=1000`],

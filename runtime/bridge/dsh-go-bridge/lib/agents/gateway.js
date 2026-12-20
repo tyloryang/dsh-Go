@@ -176,18 +176,36 @@ function normalizeBaseUrl(protocol, raw) {
   return trimmed.replace(/\/+$/, '');
 }
 
-function upstreamInferenceUrl(protocol, baseUrl, model, stream) {
+/** Appends `/v1` for OpenAI/Responses endpoints when `base` is a bare origin with no path. */
+function ensureOpenAiV1Root(base) {
+  try {
+    const parsed = new URL(base);
+    if (parsed.pathname === '/' || parsed.pathname === '') return `${base}/v1`;
+  } catch {}
+  return base;
+}
+
+/** Returns true when a bare-origin OpenAI/Responses request hit 404 on `/v1/...` and can retry at root. */
+function shouldFallbackToBareOrigin(protocol, baseUrl, status) {
+  if (status !== 404) return false;
+  if (protocol !== 'openai' && protocol !== 'responses') return false;
+  const normalized = normalizeBaseUrl(protocol, baseUrl);
+  return Boolean(normalized && ensureOpenAiV1Root(normalized) !== normalized);
+}
+
+function upstreamInferenceUrl(protocol, baseUrl, model, stream, { skipAutoV1 = false } = {}) {
   const base = normalizeBaseUrl(protocol, baseUrl);
   if (!base) return null;
+  const apiBase = skipAutoV1 ? base : ensureOpenAiV1Root(base);
   if (protocol === 'anthropic') {
     if (base.endsWith('/messages')) return base;
     return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
   }
   if (protocol === 'responses') {
-    return base.endsWith('/responses') ? base : `${base}/responses`;
+    return base.endsWith('/responses') ? base : `${apiBase}/responses`;
   }
   if (protocol === 'openai') {
-    return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+    return base.endsWith('/chat/completions') ? base : `${apiBase}/chat/completions`;
   }
   if (protocol === 'gemini') {
     const root = /\/v1(?:beta)?$/i.test(base) ? base : `${base}/v1beta`;
@@ -205,7 +223,7 @@ function upstreamCountTokensUrl(baseUrl) {
   return base.endsWith('/v1') ? `${base}/messages/count_tokens` : `${base}/v1/messages/count_tokens`;
 }
 
-function upstreamModelsUrl(protocol, baseUrl) {
+function upstreamModelsUrl(protocol, baseUrl, { skipAutoV1 = false } = {}) {
   const base = normalizeBaseUrl(protocol, baseUrl);
   if (!base) return null;
   if (protocol === 'anthropic') {
@@ -217,7 +235,8 @@ function upstreamModelsUrl(protocol, baseUrl) {
     return `${root}/models?pageSize=1000`;
   }
   const clean = base.replace(/\/(?:chat\/completions|responses)$/, '');
-  return `${clean}/models`;
+  const root = !skipAutoV1 && clean === base ? ensureOpenAiV1Root(clean) : clean;
+  return `${root}/models`;
 }
 
 function selectUpstreamProtocol(inboundProtocol, channel) {
@@ -611,45 +630,51 @@ export function createChannelGateway({
       const { cand, key } = candidates[i];
       const chosen = selectUpstreamProtocol(parsed.protocol, cand.channel);
       if (!chosen) continue;
-      const url = upstreamModelsUrl(chosen.protocol, chosen.baseUrl);
-      if (!url) continue;
-      const headers = buildUpstreamHeaders(chosen.protocol, cand.token, cand.channel, req.headers, chosen.translated, false);
-      const t0 = performance.now();
-      const { promise, clearTtfb } = fetchWithTtfb(url, { method: 'GET', headers }, downstreamSignal);
-      try {
-        const upRes = await promise;
-        const text = await upRes.text();
-        clearTtfb();
-        if (upRes.ok) {
-          cooldowns.delete(key);
-          stat.lastLatencyMs = Math.max(0, Math.round(performance.now() - t0));
-          stat.lastError = null;
-          let json;
-          try { json = JSON.parse(text); } catch { json = null; }
-          if (json !== null) {
-            if (!chosen.translated && parsed.protocol === chosen.protocol) {
-              res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-              res.end(text);
+      for (const skipAutoV1 of [false, true]) {
+        if (downstreamSignal.aborted) return;
+        const url = upstreamModelsUrl(chosen.protocol, chosen.baseUrl, { skipAutoV1 });
+        if (!url) break;
+        const headers = buildUpstreamHeaders(chosen.protocol, cand.token, cand.channel, req.headers, chosen.translated, false);
+        const t0 = performance.now();
+        const { promise, clearTtfb } = fetchWithTtfb(url, { method: 'GET', headers }, downstreamSignal);
+        try {
+          const upRes = await promise;
+          const text = await upRes.text();
+          clearTtfb();
+          if (upRes.ok) {
+            cooldowns.delete(key);
+            stat.lastLatencyMs = Math.max(0, Math.round(performance.now() - t0));
+            stat.lastError = null;
+            let json;
+            try { json = JSON.parse(text); } catch { json = null; }
+            if (json !== null) {
+              if (!chosen.translated && parsed.protocol === chosen.protocol) {
+                res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+                res.end(text);
+                return;
+              }
+              const ids = parseModelIds(json);
+              sendJson(res, 200, formatModelList(parsed.protocol, ids, cand.channel?.name));
               return;
             }
-            const ids = parseModelIds(json);
-            sendJson(res, 200, formatModelList(parsed.protocol, ids, cand.channel?.name));
-            return;
           }
-        }
-        if (RETRYABLE_STATUSES.has(upRes.status) && i + 1 < candidates.length) {
-          recordCooldown(key, upRes.status, upRes.headers.get('retry-after'));
-          stat.failovers += 1;
-          continue;
-        }
-      } catch (err) {
-        clearTtfb();
-        if (downstreamSignal.aborted) return;
-        stat.lastError = redactSecrets(err?.message || 'models fetch failed', secrets);
-        recordCooldown(key, 503, null);
-        if (i + 1 < candidates.length) {
-          stat.failovers += 1;
-          continue;
+          if (!skipAutoV1 && shouldFallbackToBareOrigin(chosen.protocol, chosen.baseUrl, upRes.status)) {
+            continue;
+          }
+          if (RETRYABLE_STATUSES.has(upRes.status) && i + 1 < candidates.length) {
+            recordCooldown(key, upRes.status, upRes.headers.get('retry-after'));
+            stat.failovers += 1;
+          }
+          break;
+        } catch (err) {
+          clearTtfb();
+          if (downstreamSignal.aborted) return;
+          stat.lastError = redactSecrets(err?.message || 'models fetch failed', secrets);
+          recordCooldown(key, 503, null);
+          if (i + 1 < candidates.length) {
+            stat.failovers += 1;
+          }
+          break;
         }
       }
     }
@@ -777,16 +802,17 @@ export function createChannelGateway({
       const targetModel = resolveTargetModel(requestedModel, cand.channel, translated, { routeChanged });
       statFor(backendKey, cand.channel, upstreamProtocol, translated);
 
-      const url = upstreamInferenceUrl(upstreamProtocol, baseUrl, targetModel, isStream);
-      if (!url) continue;
-
       let omitStreamOptions = false;
       let legacyMaxTokens = false;
+      let skipAutoV1 = false;
 
       // Inner loop allows a single same-candidate compatibility downgrade (e.g. dropping stream_options)
       // before counting as a candidate failure.
       for (let compatRetry = 0; compatRetry < 2; compatRetry += 1) {
         if (downstreamSignal.aborted || committed) return;
+
+        const url = upstreamInferenceUrl(upstreamProtocol, baseUrl, targetModel, isStream, { skipAutoV1 });
+        if (!url) break;
 
         let ir = null;
         let outgoingBody;
@@ -844,7 +870,11 @@ export function createChannelGateway({
           clearTtfb();
           if (downstreamSignal.aborted) return;
 
-          // Same-candidate compatibility downgrade for older OpenAI-compatible proxies.
+          // Same-candidate compatibility downgrade for bare-origin root endpoints and older OpenAI-compatible proxies.
+          if (compatRetry === 0 && !skipAutoV1 && shouldFallbackToBareOrigin(upstreamProtocol, baseUrl, upRes.status)) {
+            skipAutoV1 = true;
+            continue;
+          }
           if (translated && upstreamProtocol === 'openai' && upRes.status === 400 && compatRetry === 0) {
             if (!omitStreamOptions && isStream && /stream_options|include_usage/i.test(errText)) {
               omitStreamOptions = true;
@@ -1339,57 +1369,71 @@ export async function probeChannel({
     return out;
   };
 
-  const runModelsProbe = async () => {
-    const url = upstreamModelsUrl(protocol, baseUrl);
-    if (!url) {
-      return {
-        ok: false, status: 0, latencyMs: elapsed(), method: 'models', protocol,
-        modelCount: 0, models: [], error: 'invalid baseUrl or protocol', hint: 'Check protocol and baseUrl.',
-      };
-    }
+  const executeProbe = async ({ method, resolveUrl, body, onSuccess }) => {
     const authModes = protocol === 'anthropic' && (!authHeader || authHeader === 'auto')
       ? ['x-api-key', 'bearer']
       : [authHeader || 'auto'];
 
     let lastStatus = 0;
-    let lastError = 'models probe failed';
-    for (const mode of authModes) {
-      try {
-        const res = await fetchImpl(url, {
-          method: 'GET',
-          headers: makeHeaders(mode, false),
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        const text = await res.text();
-        if (res.ok) {
-          let json;
-          try { json = JSON.parse(text); } catch { json = null; }
-          const models = json ? parseModelIds(json).slice(0, 1000) : [];
-          return {
-            ok: true, status: res.status, latencyMs: elapsed(), method: 'models', protocol,
-            modelCount: models.length, models, error: null, hint: null,
-          };
-        }
-        lastStatus = res.status;
-        lastError = clean(summarizeErrorText(text, res.status));
-        if ((res.status === 401 || res.status === 403) && authModes.length > 1) continue;
-        break;
-      } catch (err) {
-        const errName = err?.name;
+    let lastError = `${method} probe failed`;
+    for (const skipAutoV1 of [false, true]) {
+      const url = resolveUrl(skipAutoV1);
+      if (!url) {
         return {
-          ok: false, status: 0, latencyMs: elapsed(), method: 'models', protocol,
-          modelCount: 0, models: [],
-          error: clean(err?.message || 'network error'),
-          hint: hintForFailure(0, protocol, authHeader, errName),
+          ok: false, status: 0, latencyMs: elapsed(), method, protocol,
+          modelCount: 0, models: [], error: 'invalid baseUrl or protocol', hint: 'Check protocol and baseUrl.',
         };
       }
+      let retryBareRoot = false;
+      for (const mode of authModes) {
+        try {
+          const res = await fetchImpl(url, {
+            method: body === undefined ? 'GET' : 'POST',
+            headers: makeHeaders(mode, body !== undefined),
+            ...(body === undefined ? {} : { body }),
+            redirect: 'manual',
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          const text = await res.text();
+          if (res.ok) return onSuccess(res, text);
+          lastStatus = res.status;
+          lastError = clean(summarizeErrorText(text, res.status));
+          if (!skipAutoV1 && shouldFallbackToBareOrigin(protocol, baseUrl, res.status)) {
+            retryBareRoot = true;
+            break;
+          }
+          if ((res.status === 401 || res.status === 403) && authModes.length > 1) continue;
+          break;
+        } catch (err) {
+          return {
+            ok: false, status: 0, latencyMs: elapsed(), method, protocol,
+            modelCount: 0, models: [],
+            error: clean(err?.message || 'network error'),
+            hint: hintForFailure(0, protocol, authHeader, err?.name),
+          };
+        }
+      }
+      if (!retryBareRoot) break;
     }
     return {
-      ok: false, status: lastStatus, latencyMs: elapsed(), method: 'models', protocol,
+      ok: false, status: lastStatus, latencyMs: elapsed(), method, protocol,
       modelCount: 0, models: [], error: lastError, hint: hintForFailure(lastStatus, protocol, authHeader),
     };
   };
+
+  const runModelsProbe = () => executeProbe({
+    method: 'models',
+    resolveUrl: skipAutoV1 => upstreamModelsUrl(protocol, baseUrl, { skipAutoV1 }),
+    onSuccess: (res, text) => {
+      let json;
+      try { json = JSON.parse(text); } catch { json = null; }
+      const models = json ? parseModelIds(json).slice(0, 1000) : [];
+      return {
+        ok: true, status: res.status, latencyMs: elapsed(), method: 'models', protocol,
+        modelCount: models.length, models, error: null, hint: null,
+      };
+    },
+  });
 
   const runChatProbe = async () => {
     const targetModel = typeof model === 'string' ? model.trim() : '';
@@ -1401,54 +1445,15 @@ export async function probeChannel({
         hint: 'Provide a model id to run a lightweight inference probe.',
       };
     }
-    const url = upstreamInferenceUrl(protocol, baseUrl, targetModel, false);
-    if (!url) {
-      return {
-        ok: false, status: 0, latencyMs: elapsed(), method: 'chat', protocol,
-        modelCount: 0, models: [], error: 'invalid baseUrl or protocol', hint: 'Check protocol and baseUrl.',
-      };
-    }
-    const authModes = protocol === 'anthropic' && (!authHeader || authHeader === 'auto')
-      ? ['x-api-key', 'bearer']
-      : [authHeader || 'auto'];
-
-    let lastStatus = 0;
-    let lastError = 'chat probe failed';
-    const body = JSON.stringify(buildProbeChatPayload(protocol, targetModel));
-    for (const mode of authModes) {
-      try {
-        const res = await fetchImpl(url, {
-          method: 'POST',
-          headers: makeHeaders(mode, true),
-          body,
-          redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-        const text = await res.text();
-        if (res.ok) {
-          return {
-            ok: true, status: res.status, latencyMs: elapsed(), method: 'chat', protocol,
-            modelCount: 0, models: [], error: null, hint: null,
-          };
-        }
-        lastStatus = res.status;
-        lastError = clean(summarizeErrorText(text, res.status));
-        if ((res.status === 401 || res.status === 403) && authModes.length > 1) continue;
-        break;
-      } catch (err) {
-        const errName = err?.name;
-        return {
-          ok: false, status: 0, latencyMs: elapsed(), method: 'chat', protocol,
-          modelCount: 0, models: [],
-          error: clean(err?.message || 'network error'),
-          hint: hintForFailure(0, protocol, authHeader, errName),
-        };
-      }
-    }
-    return {
-      ok: false, status: lastStatus, latencyMs: elapsed(), method: 'chat', protocol,
-      modelCount: 0, models: [], error: lastError, hint: hintForFailure(lastStatus, protocol, authHeader),
-    };
+    return executeProbe({
+      method: 'chat',
+      resolveUrl: skipAutoV1 => upstreamInferenceUrl(protocol, baseUrl, targetModel, false, { skipAutoV1 }),
+      body: JSON.stringify(buildProbeChatPayload(protocol, targetModel)),
+      onSuccess: res => ({
+        ok: true, status: res.status, latencyMs: elapsed(), method: 'chat', protocol,
+        modelCount: 0, models: [], error: null, hint: null,
+      }),
+    });
   };
 
   if (probe === 'chat') return runChatProbe();
